@@ -27,7 +27,6 @@ TASKS = [
     ("burn",  "Сжечь 10 ICE",        "total_burned", 10, 5),
 ]
 TZ = timezone(timedelta(hours=6))   # новый день по Бишкеку
-CHAT_PAUSE = 2                      # секунд между сообщениями одного игрока
 TURN_SEC = 20                       # секунд на ход в онлайн-бою (потом удар сам)
 QUEUE_TTL = 8                       # игрок вышел из поиска, если столько секунд молчит
 GONE_SEC = 30                       # вышел из боя -> поражение
@@ -47,9 +46,9 @@ def plain(text):
 
 def install(g):
     app, users, db = g["app"], g["users"], g["db"]
-    chat = db["web_chat"]
     try:
-        chat.create_index("ts")
+        db["web_chat"].create_index("ts")
+        db["web_chat"].create_index("upd")
     except Exception as e:
         g["logger"].warning(f"web_chat index: {e}")
 
@@ -175,8 +174,30 @@ def install(g):
         v = hashlib.md5(str(file_id).encode()).hexdigest()[:8]
         return {"url": f"/api/media/{key}?s={sign(key)}&v={v}", "video": video}
 
+    avatars = {}
+
+    def avatar(uid):
+        hit = avatars.get(uid)
+        if not hit or time.time() - hit[1] > 3600:
+            try:
+                photos = g["bot"].get_user_profile_photos(uid, limit=1)
+                fid = photos.photos[0][0].file_id if photos.photos else None
+            except Exception:
+                fid = None
+            hit = avatars[uid] = (fid, time.time())
+        return hit[0]
+
     def media_source(key):
         kind, _, rest = key.partition("-")
+        if kind in ("pk", "pt"):
+            return g["web_pack_file"](kind, rest)
+        if kind == "ava":
+            return avatar(int(rest))
+        if kind == "frame":
+            u = users.find_one({"_id": int(rest)}) or {}
+            return ((u.get("active") or {}).get("frame") or {}).get("file_id")
+        if kind == "page":
+            return (g["shop_pages"].find_one({"_id": rest}) or {}).get("file_id")
         if kind == "bg":
             u = users.find_one({"_id": int(rest)}) or {}
             bg = (u.get("active") or {}).get("bg") or {}
@@ -204,8 +225,9 @@ def install(g):
             if fid not in MEDIA:
                 info = g["bot"].get_file(fid)
                 ext = info.file_path.rsplit(".", 1)[-1].lower()
-                mime = {"mp4": "video/mp4", "png": "image/png", "gif": "image/gif", "webp": "image/webp"}.get(ext, "image/jpeg")
-                if len(MEDIA) >= 40:
+                mime = {"mp4": "video/mp4", "png": "image/png", "gif": "image/gif", "webp": "image/webp",
+                        "webm": "video/webm", "tgs": "application/gzip"}.get(ext, "image/jpeg")
+                if len(MEDIA) >= 250:
                     MEDIA.pop(next(iter(MEDIA)))
                 MEDIA[fid] = (g["bot"].download_file(info.file_path), mime)
             data, mime = MEDIA[fid]
@@ -335,33 +357,6 @@ def install(g):
             return jsonify({"error": "Награда уже получена"}), 400
         nu = users.find_one({"_id": uid}) or {}
         return jsonify({"reward": task["reward"], "new_balance": round(float(nu.get("balance", 0)), 2)})
-
-    # ── общий чат ────────────────────────────────────────────
-    @route("/api/chat")
-    def chat_get(uid, u):
-        try:
-            after = float(request.args.get("after", 0))
-        except ValueError:
-            after = 0
-        rows = list(chat.find({"ts": {"$gt": after}}, {"_id": 0, "web_ts": 0}).sort("ts", -1).limit(50))
-        return jsonify({"messages": rows[::-1]})
-
-    @route("/api/chat", "POST")
-    def chat_post(uid, u):
-        text = str(body().get("text", "")).strip()[:300]
-        if not text:
-            return jsonify({"error": "Пустое сообщение"}), 400
-        if g["is_bad_text"](text):
-            return jsonify({"error": "Сообщение не прошло фильтр"}), 400
-        now = time.time()
-        res = users.update_one(
-            {"_id": uid, "$or": [{"web_chat_ts": {"$exists": False}}, {"web_chat_ts": {"$lt": now - CHAT_PAUSE}}]},
-            {"$set": {"web_chat_ts": now}})
-        if res.modified_count == 0:
-            return jsonify({"error": "Не так быстро"}), 429
-        chat.insert_one({"uid": uid, "name": g["disp_name"](u), "level": u.get("level", 1),
-                         "text": text, "ts": now})
-        return jsonify({"success": True})
 
     # ── онлайн-бой 1х1 и 5х5 между живыми игроками ───────────
     def today():
@@ -614,7 +609,7 @@ def install(g):
             background = media(f"bg-{uid}", u["vip_background"], "photo" if u.get("vip_type") == "photo" else "animation")
         else:
             background = None
-        friends = [{"name": g["disp_name"](f), "level": f.get("level", 1)}
+        friends = [{"uid": f["_id"], "name": g["disp_name"](f), "level": f.get("level", 1)}
                    for f in users.find({"referrer": uid}).limit(50)]
         clan = g["get_user_clan"](uid)
         data = None
@@ -628,8 +623,10 @@ def install(g):
                     "max": g["clan_max_members"](clan), "ice": treasury.get("ice", 0), "jewel": treasury.get("jewel", 0),
                     "title": str(title or ""),
                     "banner": media(f"clan-{clan['_id']}", clan.get("file_id"), clan.get("media_type", "photo")),
-                    "members": [{"name": g["disp_name"](p), "level": p.get("level", 1), "role": role(p["_id"])} for p in people]}
-        return jsonify({"nick": g["disp_name"](u), "level": u.get("level", 1), "rp": u.get("rp", 0),
+                    "members": [{"uid": p["_id"], "name": g["disp_name"](p), "level": p.get("level", 1), "role": role(p["_id"])} for p in people]}
+        fr = active.get("frame") or {}
+        return jsonify({"frame": media(f"frame-{uid}", fr.get("file_id"), fr.get("media_type", "photo")),
+                        "nick": g["disp_name"](u), "level": u.get("level", 1), "rp": u.get("rp", 0),
                         "wins": u.get("wins", 0), "vip": bool(u.get("is_vip")),
                         "emoji": (active.get("emoji") or {}).get("emoji", ""),
                         "title": (active.get("title") or {}).get("title", ""), "background": background,
@@ -637,3 +634,6 @@ def install(g):
                         "count": u.get("ref_count", 0),
                         "bonus": g["REF_BONUS_VIP"] if u.get("is_vip") else g["REF_BONUS"],
                         "friends": friends, "clan": data})
+
+    import webmore
+    webmore.install(g, route, media, body, plain)
