@@ -15,6 +15,8 @@ CHAT_KEEP = 500            # сколько последних сообщени�
 CHAT_DAYS = 7              # и не дольше стольких дней
 CHAT_PAUSE = 1             # секунд между сообщениями
 NOTIFY_PAUSE = 20          # не чаще одного уведомления одному игроку за столько секунд
+WAIT_MAX = 20              # сколько секунд держать запрос в ожидании нового сообщения
+WAITERS = 150              # больше стольких ожидающих — отвечаем сразу
 REACTIONS = ["👍", "❤️", "🔥", "😂", "😮", "😢", "👎", "🎉"]
 PACK = {}                  # кэш пака стикеров
 
@@ -53,7 +55,7 @@ def install(g, route, media, body, plain):
 
     @route("/api/whoami")
     def whoami(uid, u):
-        return jsonify(person(u))
+        return jsonify(dict(person(u), admin=uid == g["ADMIN_ID"]))
 
     @route("/api/player")
     def player(uid, u):
@@ -331,7 +333,7 @@ def install(g, route, media, body, plain):
         r = users.update_one({"_id": uid, "cards.id": cid}, up)
         return jsonify({"message": f"+{value} Jewel"}) if r.modified_count else fail("Карта не найдена", 404)
 
-    # ── пак стикеров / гифок / премиум-эмодзи (наполняет админ командой /chatpack) ──
+    # ── пак стикеров / гифок / премиум-эмодзи (наполняет админ командой /setpack) ──
     def pack_all():
         if time.time() - PACK.get("at", 0) > 20:
             PACK["rows"] = {x["_id"]: x for x in pack.find().sort("added", 1)}
@@ -390,12 +392,12 @@ def install(g, route, media, body, plain):
                 n = add_pack("gif", a.file_id, a.file_unique_id, "video", thumb.file_id if thumb else None, prem)
             reply = "Не понял. Пришлите стикер, гиф, ссылку на набор или премиум-эмодзи." if n is None else f"➕ Добавлено: {n}. Шлите ещё."
         except Exception as e:
-            g["logger"].warning(f"chatpack: {e}")
+            g["logger"].warning(f"setpack: {e}")
             reply = "❌ Не получилось добавить. Проверьте ссылку."
         g["adm_ask"](m.chat.id, reply, pack_step, prem)
 
-    @bot.message_handler(commands=["chatpack"])
-    def chatpack_cmd(m):
+    @bot.message_handler(commands=["setpack"])
+    def setpack_cmd(m):
         if m.from_user.id != g["ADMIN_ID"]:
             return
         arg = (m.text or "").split()[1:]
@@ -433,16 +435,35 @@ def install(g, route, media, body, plain):
             out.append(m)
         return out
 
+    changed = threading.Condition()
+    version = [0]
+    waiting = [0]
+
+    def wake():
+        with changed:
+            version[0] += 1
+            changed.notify_all()
+
     def chat_get(uid, u):
         try:
             after = float(request.args.get("after", 0))
+            wait = min(WAIT_MAX, max(0.0, float(request.args.get("wait", 0))))
         except ValueError:
-            after = 0
+            after, wait = 0, 0
         q = {"upd": {"$gt": after}}
+        if after and wait:
+            with changed:
+                seen = version[0]
+                if waiting[0] < WAITERS and not chat.find_one(q, {"_id": 1}):
+                    waiting[0] += 1
+                    try:
+                        changed.wait_for(lambda: version[0] != seen, timeout=wait)
+                    finally:
+                        waiting[0] -= 1
         if not after:
             q["deleted"] = {"$ne": True}
         rows = list(chat.find(q).sort("ts", -1).limit(60))[::-1]
-        return jsonify({"messages": view(rows, uid), "now": max([r["upd"] for r in rows], default=after),
+        return jsonify({"messages": view(rows, uid), "now": max([r["upd"] for r in rows], default=after or time.time() - 1),
                         "admin": uid == g["ADMIN_ID"]})
 
     notified = {}
@@ -513,6 +534,7 @@ def install(g, route, media, body, plain):
                 answered = src["uid"]
         row.update(ts=now, upd=now)
         chat.insert_one(row)
+        wake()
         if answered and answered != uid:
             notify(answered, f"💬 {name} ответил вам в чате:\n{preview(row)}")
         for nick in set(re.findall(r"@([^\W_]{3,20})", row.get("text", ""))[:5]):
@@ -521,7 +543,7 @@ def install(g, route, media, body, plain):
                 notify(t["_id"], f"📣 {name} упомянул вас в чате:\n{preview(row)}")
         if random.random() < 0.05:
             cleanup()
-        return jsonify({"success": True})
+        return jsonify({"success": True, "message": view([row], uid)[0]})
 
     g["app"].add_url_rule("/api/chat", "web_GET_chat", _wrap(g, chat_get), methods=["GET"])
     g["app"].add_url_rule("/api/chat", "web_POST_chat", _wrap(g, chat_post), methods=["POST"])
@@ -545,6 +567,7 @@ def install(g, route, media, body, plain):
         if not had:
             react.setdefault(key, []).append(uid)
         chat.update_one({"_id": r["_id"]}, {"$set": {"react": {k: v for k, v in react.items() if v}, "upd": time.time()}})
+        wake()
         return jsonify({"success": True})
 
     @route("/api/chat/delete", "POST")
@@ -554,6 +577,7 @@ def install(g, route, media, body, plain):
             q["uid"] = uid
         r = chat.update_one(q, {"$set": {"deleted": True, "upd": time.time()},
                                 "$unset": {"text": "", "react": "", "media": "", "reply": ""}})
+        wake()
         return jsonify({"success": True}) if r.modified_count else fail("Нельзя удалить", 403)
 
 

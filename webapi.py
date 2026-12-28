@@ -89,11 +89,10 @@ def install(g):
         cfg = g["pass_cfg"]()
         burned, rank, _ = g["pass_state"](u, cfg)
         ranks = cfg.get("ranks", [])
-        banner = str(cfg.get("banner") or "")
         return jsonify({"nick": g["disp_name"](u), "pass": {
             "name": cfg.get("name", "Season Pass"), "rank": rank, "ranks": len(ranks),
             "burned": round(burned, 2), "total": ranks[-1]["need"] if ranks else 0,
-            "banner": banner if banner.startswith("https://") and cfg.get("banner_type", "photo") == "photo" else "",
+            "banner": pass_banner(cfg),
         }})
 
     # ── кейсы ────────────────────────────────────────────────
@@ -187,8 +186,16 @@ def install(g):
             hit = avatars[uid] = (fid, time.time())
         return hit[0]
 
+    def pass_banner(cfg):
+        """Баннер сезона: ссылка или файл, загруженный админом в Telegram."""
+        return media("pass-banner", cfg.get("banner"), cfg.get("banner_type", "photo"))
+
     def media_source(key):
         kind, _, rest = key.partition("-")
+        if kind == "pass":
+            return g["pass_cfg"]().get("banner")
+        if kind == "con":
+            return g["web_console_file"](rest)
         if kind in ("pk", "pt"):
             return g["web_pack_file"](kind, rest)
         if kind == "ava":
@@ -578,7 +585,6 @@ def install(g):
         u = users.find_one({"_id": uid})
         cfg = g["pass_cfg"]()
         burned, rank, p = g["pass_state"](u, cfg)
-        banner = str(cfg.get("banner") or "")
 
         def reward_view(r):
             if not r or r.get("type") in (None, "none"):
@@ -589,7 +595,7 @@ def install(g):
             return {"type": r["type"], "text": text}
         return jsonify({"name": cfg.get("name", ""), "desc": cfg.get("desc", ""), "burned": round(burned, 2),
                         "vip": bool(u.get("is_vip")), "rank": rank,
-                        "banner": banner if banner.startswith("https://") and cfg.get("banner_type", "photo") == "photo" else "",
+                        "banner": pass_banner(cfg),
                         "ranks": [{"need": r["need"], "free": reward_view(r.get("reward")), "bonus": reward_view(r.get("vip")),
                                    "got": i in p.get("claimed", []), "got_vip": i in p.get("vip_claimed", [])}
                                   for i, r in enumerate(cfg.get("ranks", []), 1)]})
@@ -637,3 +643,5 @@ def install(g):
 
     import webmore
     webmore.install(g, route, media, body, plain)
+    import webbridge
+    webbridge.install(g, route, media, body, plain)
