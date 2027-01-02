@@ -767,21 +767,7 @@ def mention_html(uid, name):
     return f'<a href="tg://user?id={uid}">{safe_name}</a>'
 
 def is_subscribed(m):
-    try:
-        status = bot.get_chat_member(CHANNEL_ID, m.from_user.id).status
-        if status in ["member", "administrator", "creator"]:
-            return True
-    except Exception as e:
-        logger.warning(f"Не удалось проверить подписку: {e}")
-        return True
-
-    bot.send_message(
-        m.chat.id,
-        f"❌ <b>Доступ ограничен!</b>\n\nЧтобы играть, подпишитесь на наш канал: {CHANNEL_ID}",
-        parse_mode="HTML",
-        message_thread_id=getattr(m, "message_thread_id", None)
-    )
-    return False
+    return True  # обязательная подписка отключена
 
 def create_main_keyboard():
     """Меню, страница 1"""
@@ -915,17 +901,8 @@ def start(m):
             return
 
         if is_new_user and ref_id and ref_id != uid:
-            referrer = users.find_one({"_id": ref_id})
-            if referrer:
-                is_vip = referrer.get("is_vip", False)
-                bonus = REF_BONUS_VIP if is_vip else REF_BONUS
-                users.update_one({"_id": ref_id}, {"$inc": {"balance": bonus, "ref_count": 1}})
-                users.update_one({"_id": uid}, {"$set": {"referrer": ref_id}})
-                check_achievements(ref_id)
-                try:
-                    bot.send_message(ref_id, f"💎 У вас новый реферал! Вам начислено <b>+{fmt(bonus)} ICE</b>", parse_mode="HTML")
-                except:
-                    pass
+            if users.find_one({"_id": ref_id}):
+                users.update_one({"_id": uid}, {"$set": {"referrer": ref_id, "ref_pending": True}})
 
         # НОВОЕ v3: ссылка-приглашение в клан и выбор ника
         clan_code = None
@@ -1028,10 +1005,13 @@ def farm(m):
             total_gain = round(total_gain + bonus_ice, 2)
             final_balance = round(final_balance + total_gain, 2)
 
-            users.update_one(
-                {"_id": u["_id"]},
-                {"$set": {"farm": now, "balance": final_balance}, "$inc": {"farm_count": 1}}
+            claim = users.update_one(
+                {"_id": u["_id"], "farm": u.get("farm")},
+                {"$set": {"farm": now}, "$inc": {"farm_count": 1, "balance": total_gain}}
             )
+            if claim.modified_count == 0:
+                return
+            ice_lines += growth.on_farm(u["_id"], m.chat, total_gain)
             check_achievements(u["_id"])
 
             for fl in found_lines:
@@ -2741,7 +2721,7 @@ def referral_menu(m):
             f"Приглашайте друзей и получайте бонусы за каждого новичка!\n\n"
             f"💰 Ваша награда: <b>{fmt(bonus)} ICE</b> за друга\n"
             f"🔗 Ваша ссылка:\n<code>{ref_link}</code>\n\n"
-            f"<i>Просто отправьте эту ссылку другу. Бонус начислится, когда он нажмет Start.</i>")
+            f"<i>Просто отправьте эту ссылку другу. Бонус начислится, когда он сделает 5 фармов.</i>")
 
     bot.send_message(m.chat.id, text, parse_mode="HTML")
 
@@ -8947,6 +8927,7 @@ def api_farm():
         found_lines, bonus_ice = roll_farm_find(uid, inv)
         total = round(total + bonus_ice, 2)
         users.update_one({"_id": uid}, {"$inc": {"balance": total}})
+        growth.on_farm(uid, None, total)
 
         # Snow Jewel (капсула) — как в боте, одной кнопкой
         jewel = 0.0
@@ -9283,6 +9264,9 @@ def api_place_pixel():
 # запросы сайта (кейсы, инвентарь, пасс, задания, чат)
 import webapi
 webapi.install(globals())
+
+import growth
+growth.install(globals())
 
 # ---------- RUN ----------
 if __name__ == "__main__":
